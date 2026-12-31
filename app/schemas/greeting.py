@@ -195,7 +195,7 @@ class GreetingRespondRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    message: str = Field(..., min_length=1, max_length=200)
+    message: str = Field(..., min_length=1, max_length=2000)
     timezone: str = Field(default="Asia/Kolkata", max_length=64)
     language: GreetingLanguage | None = None
     tone: GreetingTone | None = None
@@ -211,10 +211,11 @@ class GreetingRespondRequest(BaseModel):
 
 
 class GreetingRespondData(BaseModel):
-    """Short natural reply for chat greetings."""
+    """Natural reply for chat greetings or any user question in the greeting box."""
 
     matched: bool = True
     headline: str
+    answer: str | None = None
     context_line: str | None = None
     spoken_greeting: str
     time_bucket: GreetingTimeBucket

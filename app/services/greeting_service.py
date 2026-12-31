@@ -20,6 +20,7 @@ from app.llm.client import get_llm_client
 from app.models.asset import Asset, AssetRequest
 from app.models.attendance import Attendance
 from app.models.audit_log import AuditLog
+from app.models.company import Company
 from app.models.employee import Employee
 from app.models.employee_document import EmployeeDocument
 from app.models.employee_policy_acceptance import PolicyAcknowledgementAssignment
@@ -392,8 +393,9 @@ def _short_first_name(full_name: str | None) -> str:
 
 
 def _clean_spoken(text: str) -> str:
-    # Strip basic emoji/symbols so TTS sounds natural.
-    return re.sub(r"[^\w\s.,'’!?-]", "", text, flags=re.UNICODE).replace("  ", " ").strip()
+    # Strip emojis/symbols while preserving Latin + Devanagari letters and combining marks (matras).
+    cleaned = re.sub(r"[^\w\s\u0900-\u097F.,'’!?-]", "", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _format_context_sentence(parts: list[str], language: GreetingLanguage) -> str | None:
@@ -1108,7 +1110,7 @@ class GreetingService:
             f"{emoji_rule}\n"
             "STRICT RULES:\n"
             "1. Return ONLY a valid JSON object with keys: headline, context_line, spoken_greeting.\n"
-            "2. headline must be 1 short sentence (max 10 words) addressing the user by first name.\n"
+            "2. headline must be ONLY a short greeting addressing the user by first name (max 8 words). Do NOT put pending counts or tasks inside headline.\n"
             "3. Preserve ALL facts and exact numbers from base_context_line. NEVER invent counts, tasks, names, salaries, CTCs, birth years, or ages.\n"
             "4. If base_context_line is null, set context_line to null.\n"
             "5. If base_context_line is non-null, keep context_line to 1 short sentence (max 18 words).\n"
@@ -1142,7 +1144,7 @@ class GreetingService:
                     num_predict=160,
                     json_mode=True,
                 ),
-                timeout=8.0,
+                timeout=15.0,
             )
             cleaned = (raw or "").strip()
             if cleaned.startswith("```"):
@@ -1302,6 +1304,281 @@ class GreetingService:
             model=model_used,
         )
 
+    async def _gather_safe_live_facts(
+        self,
+        *,
+        user_id: uuid.UUID,
+        company_id: uuid.UUID | None,
+        role: str,
+        display_name: str,
+        employee: Employee | None,
+        today: date,
+        local_now: datetime,
+    ) -> dict[str, Any]:
+        """Gather a strictly RBAC-safe, privacy-safe live snapshot from PostgreSQL.
+
+        NEVER includes salaries, CTCs, PIP notes, POSH cases, raw 360 feedback,
+        credentials, or other employees' private requests.
+        """
+        norm = _normalize_role(role)
+        facts: dict[str, Any] = {
+            "user_first_name": display_name,
+            "role": norm,
+            "local_date": today.isoformat(),
+            "weekday": local_now.strftime("%A"),
+            "local_time": local_now.strftime("%H:%M"),
+            "company_name": None,
+        }
+
+        if company_id:
+            try:
+                comp_res = await self.session.execute(
+                    select(Company.name).where(Company.id == company_id)
+                )
+                facts["company_name"] = comp_res.scalar_one_or_none()
+            except Exception:
+                pass
+
+            org_note = await self.get_org_note(company_id)
+            if org_note and org_note.message:
+                facts["active_org_banner"] = org_note.message
+
+            occasions = await self.list_occasions(company_id, upcoming_days=7, tz_name=str(local_now.tzinfo or DEFAULT_TIMEZONE))
+            if occasions:
+                facts["upcoming_occasions"] = [
+                    {"title": o.title, "month_day": o.month_day, "days_until": o.days_until}
+                    for o in occasions[:3]
+                ]
+
+        # Self-scoped facts for the authenticated user (if linked to an employee record).
+        if employee:
+            att_res = await self.session.execute(
+                select(Attendance.check_in_time, Attendance.check_out_time, Attendance.status)
+                .where(
+                    Attendance.employee_id == employee.id,
+                    Attendance.date == today,
+                )
+                .order_by(Attendance.created_at.desc())
+                .limit(1)
+            )
+            att_row = att_res.first()
+            facts["my_attendance_today"] = (
+                {
+                    "checked_in": att_row[0] is not None,
+                    "check_in_time": str(att_row[0]) if att_row[0] else None,
+                    "check_out_time": str(att_row[1]) if att_row[1] else None,
+                    "status": str(att_row[2]) if att_row[2] else None,
+                }
+                if att_row
+                else {"checked_in": False}
+            )
+            facts["my_pending_leave_requests"] = await self._safe_scalar_count(
+                select(func.count(LeaveRequest.id)).where(
+                    LeaveRequest.employee_id == employee.id,
+                    LeaveRequest.status.in_(["PENDING", "pending"]),
+                )
+            )
+            facts["my_pending_policy_acks"] = await self._safe_scalar_count(
+                select(func.count(PolicyAcknowledgementAssignment.id)).where(
+                    PolicyAcknowledgementAssignment.employee_id == employee.id,
+                    PolicyAcknowledgementAssignment.status.in_(["PENDING", "OVERDUE", "pending", "overdue"]),
+                )
+            )
+            facts["my_pending_self_reviews"] = await self._safe_scalar_count(
+                select(func.count(PerformanceReview.id)).where(
+                    PerformanceReview.employee_id == employee.id,
+                    PerformanceReview.self_rating.is_(None),
+                )
+            )
+
+        # Role-gated org summary counts (NO private details, NO salaries/POSH/PIP).
+        if company_id and norm in {"hr_admin", "super_admin"}:
+            facts["active_employees_count"] = await self._safe_scalar_count(
+                select(func.count(Employee.id)).where(
+                    Employee.company_id == company_id,
+                    Employee.is_deleted.is_(False),
+                    Employee.is_active.is_(True),
+                )
+            )
+            facts["pending_leave_approvals"] = await self._safe_scalar_count(
+                select(func.count(LeaveRequest.id))
+                .join(Employee, Employee.id == LeaveRequest.employee_id)
+                .where(
+                    Employee.company_id == company_id,
+                    LeaveRequest.status.in_(["PENDING", "pending"]),
+                )
+            )
+            facts["pending_asset_requests"] = await self._safe_scalar_count(
+                select(func.count(AssetRequest.id)).where(
+                    AssetRequest.company_id == company_id,
+                    AssetRequest.status.in_(["PENDING", "pending"]),
+                )
+            )
+            facts["pending_document_verifications"] = await self._safe_scalar_count(
+                select(func.count(EmployeeDocument.id))
+                .join(Employee, Employee.id == EmployeeDocument.employee_id)
+                .where(
+                    Employee.company_id == company_id,
+                    EmployeeDocument.is_deleted.is_(False),
+                    EmployeeDocument.is_verified.is_(False),
+                )
+            )
+            facts["waiting_visitor_passes"] = await self._safe_scalar_count(
+                select(func.count(Visitor.id)).where(
+                    Visitor.company_id == company_id,
+                    Visitor.status.in_(["EXPECTED", "WAITING", "PENDING", "expected", "waiting", "pending"]),
+                )
+            )
+        elif company_id and norm == "executive":
+            facts["active_employees_count"] = await self._safe_scalar_count(
+                select(func.count(Employee.id)).where(
+                    Employee.company_id == company_id,
+                    Employee.is_deleted.is_(False),
+                    Employee.is_active.is_(True),
+                )
+            )
+            facts["pending_offer_approvals"] = await self._safe_scalar_count(
+                select(func.count(Offer.id)).where(
+                    Offer.company_id == company_id,
+                    Offer.status.in_(["PENDING", "PENDING_APPROVAL", "pending", "pending_approval"]),
+                )
+            )
+            facts["pending_requisition_approvals"] = await self._safe_scalar_count(
+                select(func.count(JobRequisition.id)).where(
+                    JobRequisition.company_id == company_id,
+                    JobRequisition.status.in_(["PENDING", "PENDING_APPROVAL", "pending", "pending_approval"]),
+                )
+            )
+            facts["pending_payroll_runs"] = await self._safe_scalar_count(
+                select(func.count(PayrollRun.id)).where(
+                    PayrollRun.company_id == company_id,
+                    PayrollRun.status.in_(["PENDING_APPROVAL", "DRAFT", "REVIEW", "pending_approval"]),
+                )
+            )
+        elif company_id and norm == "manager" and employee:
+            facts["team_pending_leave_approvals"] = await self._safe_scalar_count(
+                select(func.count(LeaveRequest.id))
+                .join(Employee, Employee.id == LeaveRequest.employee_id)
+                .where(
+                    Employee.company_id == company_id,
+                    or_(
+                        Employee.reporting_manager_id == employee.id,
+                        Employee.manager_id == employee.id,
+                    ),
+                    LeaveRequest.status.in_(["PENDING", "pending"]),
+                )
+            )
+        elif company_id and norm == "it_admin":
+            facts["open_it_tickets"] = await self._safe_scalar_count(
+                select(func.count(HelpdeskTicket.id)).where(
+                    HelpdeskTicket.company_id == company_id,
+                    HelpdeskTicket.status.in_(["OPEN", "IN_PROGRESS", "PENDING", "open", "in_progress", "pending"]),
+                )
+            )
+            facts["pending_asset_requests"] = await self._safe_scalar_count(
+                select(func.count(AssetRequest.id)).where(
+                    AssetRequest.company_id == company_id,
+                    AssetRequest.status.in_(["PENDING", "pending"]),
+                )
+            )
+
+        return facts
+
+    async def _answer_any_message_with_ollama(
+        self,
+        *,
+        user_message: str,
+        facts: dict[str, Any],
+        language: GreetingLanguage,
+        tone: GreetingTone,
+        allow_emoji: bool,
+    ) -> tuple[str, str, str | None, str, str] | None:
+        """Answer ANY user message accurately using live safe facts + local Ollama.
+
+        Returns (headline, answer, context_line, spoken_greeting, model_name) or None.
+        """
+        if not getattr(settings, "OLLAMA_ENABLED", True):
+            return None
+
+        model_name = (getattr(settings, "OLLAMA_DEFAULT_MODEL", None) or "llama3.2:3b").strip()
+        lang_instruction = {
+            "en-IN": "Respond in crisp, natural Indian English.",
+            "hinglish": "Respond in natural Hinglish (Roman script Hindi + English mix). Never use Devanagari.",
+            "hi-IN": "Respond in natural, polite Hindi in Devanagari script.",
+        }[language]
+        tone_instruction = {
+            "calm": "Tone: calm, clear, respectful, reassuring.",
+            "warm": "Tone: warm, friendly, helpful, human.",
+            "direct": "Tone: direct, crisp, accurate, to the point.",
+        }[tone]
+        emoji_rule = (
+            "At most 1 subtle emoji allowed in headline; NEVER put emojis in spoken_greeting."
+            if allow_emoji
+            else "Do NOT use any emojis."
+        )
+
+        system_prompt = (
+            "You are the OFC360 AI Assistant.\n"
+            "The user can ask you ANYTHING — HR/workspace questions, attendance, leaves, company info, "
+            "or general knowledge/how-to questions.\n"
+            f"{lang_instruction}\n"
+            f"{tone_instruction}\n"
+            f"{emoji_rule}\n"
+            "STRICT RULES:\n"
+            "1. Return ONLY a valid JSON object with keys: headline, answer, context_line, spoken_greeting.\n"
+            "2. Directly and accurately answer the user's exact message in 'answer' (1-4 short clear sentences).\n"
+            "3. When the question is about the user's workplace/data (leaves, attendance, employees, tickets, company, date, time, occasions), "
+            "use ONLY the EXACT verified values from live_context. NEVER invent employee names, counts, or dates.\n"
+            "4. If the user asks for private/restricted data not in live_context (e.g. another employee's salary/CTC, POSH case, PIP notes, passwords, secrets), "
+            "politely decline and explain access is restricted.\n"
+            "5. If the question is general knowledge, coding, math, writing, or casual chat, answer accurately and helpfully.\n"
+            "6. headline: short crisp title (max 7 words).\n"
+            "7. context_line: 1 short helpful follow-up line (or null).\n"
+            "8. spoken_greeting: natural plain-text spoken version of the answer (no emojis, no markdown).\n"
+            "9. Output JSON only — no markdown fences, no extra text."
+        )
+
+        prompt = json.dumps(
+            {
+                "user_message": user_message,
+                "live_context": facts,
+            },
+            ensure_ascii=False,
+        )
+
+        try:
+            llm = get_llm_client()
+            raw = await asyncio.wait_for(
+                llm.complete(
+                    prompt=prompt,
+                    system=system_prompt,
+                    model=model_name,
+                    temperature=0.4,
+                    num_predict=260,
+                    json_mode=True,
+                ),
+                timeout=25.0,
+            )
+            cleaned = (raw or "").strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+            parsed = json.loads(cleaned)
+            if not isinstance(parsed, dict):
+                return None
+
+            answer = str(parsed.get("answer") or "").strip()
+            if not answer:
+                return None
+            headline = str(parsed.get("headline") or "").strip() or answer[:60]
+            raw_ctx = parsed.get("context_line")
+            context_line = str(raw_ctx).strip() if raw_ctx not in (None, "") else None
+            spoken_raw = str(parsed.get("spoken_greeting") or "").strip()
+            spoken = _clean_spoken(spoken_raw) if spoken_raw else _clean_spoken(answer)
+            return headline, answer, context_line, spoken, model_name
+        except Exception as exc:
+            logger.debug("Ollama Q&A generation failed (falling back): %s", exc)
+            return None
+
     async def respond_to_chat_greeting(
         self,
         *,
@@ -1310,27 +1587,106 @@ class GreetingService:
         role: str,
         payload: GreetingRespondRequest,
     ) -> GreetingRespondData:
-        matched = bool(_CHAT_GREETING_RE.match(payload.message))
-        resolved = await self.resolve_current_greeting(
-            user_id=user_id,
-            company_id=company_id,
-            role=role,
-            timezone_name=payload.timezone,
-            language_override=payload.language,
-            tone_override=payload.tone,
-            surface="chat",
-            use_ai=payload.use_ai,
-            user_message=payload.message,
+        is_pure_greeting = bool(_CHAT_GREETING_RE.match(payload.message))
+        if is_pure_greeting:
+            resolved = await self.resolve_current_greeting(
+                user_id=user_id,
+                company_id=company_id,
+                role=role,
+                timezone_name=payload.timezone,
+                language_override=payload.language,
+                tone_override=payload.tone,
+                surface="chat",
+                use_ai=payload.use_ai,
+                user_message=payload.message,
+            )
+            answer_text = (
+                f"{resolved.headline} {resolved.context_line}"
+                if resolved.context_line
+                else resolved.headline
+            )
+            return GreetingRespondData(
+                matched=True,
+                headline=resolved.headline,
+                answer=answer_text,
+                context_line=resolved.context_line,
+                spoken_greeting=resolved.spoken_greeting,
+                time_bucket=resolved.time_bucket,
+                language=resolved.language,
+                tone=resolved.tone,
+                starters=resolved.starters[:3],
+                generated_by=resolved.generated_by,
+                model=resolved.model,
+            )
+
+        # Free-form question / anything else -> answer accurately with live RBAC-safe DB facts + Ollama!
+        prefs = await self.get_preferences(user_id, company_id)
+        language: GreetingLanguage = payload.language or prefs.language
+        tone: GreetingTone = payload.tone or prefs.tone
+        tz = resolve_timezone(payload.timezone)
+        local_now = datetime.now(tz)
+        today = local_now.date()
+        time_bucket = resolve_time_bucket(local_now)
+        user, employee = await self._resolve_user_and_employee(user_id, company_id)
+        raw_name = prefs.display_name_override or (
+            employee.first_name if employee and employee.first_name else (user.name if user else None)
+        )
+        display_name = _short_first_name(raw_name)
+        starters = _role_starters(role)[:3]
+
+        if payload.use_ai:
+            facts = await self._gather_safe_live_facts(
+                user_id=user_id,
+                company_id=company_id,
+                role=role,
+                display_name=display_name,
+                employee=employee,
+                today=today,
+                local_now=local_now,
+            )
+            ai_qa = await self._answer_any_message_with_ollama(
+                user_message=payload.message,
+                facts=facts,
+                language=language,
+                tone=tone,
+                allow_emoji=prefs.allow_subtle_emoji,
+            )
+            if ai_qa:
+                headline, answer, context_line, spoken, model_used = ai_qa
+                return GreetingRespondData(
+                    matched=False,
+                    headline=headline,
+                    answer=answer,
+                    context_line=context_line,
+                    spoken_greeting=spoken,
+                    time_bucket=time_bucket,
+                    language=language,
+                    tone=tone,
+                    starters=starters,
+                    generated_by="ollama",
+                    model=model_used,
+                )
+
+        # Graceful fallback if AI is disabled or unreachable.
+        fallback_answer = (
+            "I couldn't reach the AI assistant right now. Please try again in a moment."
+            if language == "en-IN"
+            else (
+                "Abhi AI assistant se connect nahi ho paya. Thodi der mein dobara try karo."
+                if language == "hinglish"
+                else "अभी AI सहायक से संपर्क नहीं हो पाया। कृपया थोड़ी देर बाद पुनः प्रयास करें।"
+            )
         )
         return GreetingRespondData(
-            matched=matched,
-            headline=resolved.headline,
-            context_line=resolved.context_line,
-            spoken_greeting=resolved.spoken_greeting,
-            time_bucket=resolved.time_bucket,
-            language=resolved.language,
-            tone=resolved.tone,
-            starters=resolved.starters[:3],
-            generated_by=resolved.generated_by,
-            model=resolved.model,
+            matched=False,
+            headline=fallback_answer,
+            answer=fallback_answer,
+            context_line=None,
+            spoken_greeting=_clean_spoken(fallback_answer),
+            time_bucket=time_bucket,
+            language=language,
+            tone=tone,
+            starters=starters,
+            generated_by="template",
+            model=None,
         )
