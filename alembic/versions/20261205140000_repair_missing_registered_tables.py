@@ -91,6 +91,10 @@ _POST_20261205140000_TABLES = {
     "contact_leads",
     # Created by 20261217120000.
     "leave_approver_reassignments",
+    # Created by 20261221150000.
+    "compensation_reconciliation_proposals",
+    "payroll_cash_payments",
+    "payroll_cheque_payments",
 }
 
 
