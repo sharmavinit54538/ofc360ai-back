@@ -915,3 +915,7 @@ __all__ += [
 from app.models.public_engagement import ContactLead, Feedback
 
 __all__ += ["Feedback", "ContactLead"]
+
+from app.models.greeting import OfficeOccasion, OrgGreetingNote, UserGreetingPreference
+
+__all__ += ["UserGreetingPreference", "OrgGreetingNote", "OfficeOccasion"]

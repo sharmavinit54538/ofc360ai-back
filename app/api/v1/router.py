@@ -96,6 +96,7 @@ from app.api.v1.executive import router as executive_router
 from app.api.v1.hr_ops_analytics import router as hr_ops_analytics_router
 from app.api.v1.travel import router as travel_v1_router
 from app.api.v1.resume_parser import router as resume_parser_v1_router
+from app.api.v1.greetings import router as greetings_v1_router
 
 # ── AI Hub Gateway Routers (from app/api/v1/ai_hub/) ──────────────────────────
 from app.api.v1.ai_hub.root import router as ai_hub_root_router
@@ -288,6 +289,7 @@ def get_v1_router() -> APIRouter:
         hr_ops_analytics_router,
         travel_v1_router,
         resume_parser_v1_router,
+        greetings_v1_router,
     ):
         router.include_router(r)
     
