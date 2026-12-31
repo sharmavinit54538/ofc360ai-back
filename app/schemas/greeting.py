@@ -68,6 +68,8 @@ class GreetingCurrentData(BaseModel):
     language: GreetingLanguage
     tone: GreetingTone
     starters: list[GreetingStarter] = Field(default_factory=list)
+    generated_by: Literal["ollama", "template"] = "template"
+    model: str | None = None
 
 
 class GreetingPreferenceData(BaseModel):
@@ -197,6 +199,7 @@ class GreetingRespondRequest(BaseModel):
     timezone: str = Field(default="Asia/Kolkata", max_length=64)
     language: GreetingLanguage | None = None
     tone: GreetingTone | None = None
+    use_ai: bool = True
 
     @field_validator("message")
     @classmethod
@@ -218,3 +221,5 @@ class GreetingRespondData(BaseModel):
     language: GreetingLanguage
     tone: GreetingTone
     starters: list[GreetingStarter] = Field(default_factory=list)
+    generated_by: Literal["ollama", "template"] = "template"
+    model: str | None = None

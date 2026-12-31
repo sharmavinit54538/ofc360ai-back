@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 import uuid
@@ -11,6 +13,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.llm.client import get_llm_client
 
 from app.models.asset import Asset, AssetRequest
 from app.models.attendance import Attendance
@@ -1056,6 +1061,117 @@ class GreetingService:
         )
         return gid, headline
 
+    async def _polish_with_ollama(
+        self,
+        *,
+        display_name: str,
+        role: str,
+        language: GreetingLanguage,
+        tone: GreetingTone,
+        time_bucket: GreetingTimeBucket,
+        weekday: str,
+        matched_rule: str,
+        base_headline: str,
+        base_context_line: str | None,
+        allow_emoji: bool,
+        surface: str,
+        user_message: str | None = None,
+    ) -> tuple[str, str | None, str, str] | None:
+        """Use local Ollama to naturally phrase the greeting strictly from safe facts.
+
+        Returns (headline, context_line, spoken_greeting, model_name) or None on fallback.
+        """
+        if not getattr(settings, "OLLAMA_ENABLED", True):
+            return None
+
+        model_name = (getattr(settings, "OLLAMA_DEFAULT_MODEL", None) or "llama3.2:3b").strip()
+        lang_instruction = {
+            "en-IN": "Use crisp, natural Indian English.",
+            "hinglish": "Use natural Hinglish (Roman script Hindi + English mix, like 'Good morning Vinit, aaj kya dekhna hai?'). Never use Devanagari.",
+            "hi-IN": "Use natural, polite Hindi in Devanagari script.",
+        }[language]
+        tone_instruction = {
+            "calm": "Tone: calm, composed, reassuring, minimal.",
+            "warm": "Tone: warm, friendly, encouraging, human.",
+            "direct": "Tone: crisp, concise, action-oriented.",
+        }[tone]
+        emoji_rule = (
+            "At most 1 subtle emoji is allowed in headline only; NEVER put emojis in spoken_greeting."
+            if allow_emoji
+            else "Do NOT use any emojis."
+        )
+
+        system_prompt = (
+            "You are the greeting writer for OFC360 HR Assistant.\n"
+            f"{lang_instruction}\n"
+            f"{tone_instruction}\n"
+            f"{emoji_rule}\n"
+            "STRICT RULES:\n"
+            "1. Return ONLY a valid JSON object with keys: headline, context_line, spoken_greeting.\n"
+            "2. headline must be 1 short sentence (max 10 words) addressing the user by first name.\n"
+            "3. Preserve ALL facts and exact numbers from base_context_line. NEVER invent counts, tasks, names, salaries, CTCs, birth years, or ages.\n"
+            "4. If base_context_line is null, set context_line to null.\n"
+            "5. If base_context_line is non-null, keep context_line to 1 short sentence (max 18 words).\n"
+            "6. spoken_greeting should be plain natural text for voice TTS (no emojis, no markdown).\n"
+            "7. Output JSON only — no prose, no code fences."
+        )
+
+        facts = {
+            "user_first_name": display_name,
+            "role": _normalize_role(role),
+            "weekday": weekday,
+            "time_bucket": time_bucket,
+            "surface": surface,
+            "matched_rule": matched_rule,
+            "base_headline": base_headline,
+            "base_context_line": base_context_line,
+        }
+        if user_message:
+            facts["user_chat_message"] = user_message
+
+        prompt = f"Write a fresh natural greeting from these verified facts:\n{json.dumps(facts, ensure_ascii=False)}"
+
+        try:
+            llm = get_llm_client()
+            raw = await asyncio.wait_for(
+                llm.complete(
+                    prompt=prompt,
+                    system=system_prompt,
+                    model=model_name,
+                    temperature=0.65,
+                    num_predict=160,
+                    json_mode=True,
+                ),
+                timeout=8.0,
+            )
+            cleaned = (raw or "").strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+            parsed = json.loads(cleaned)
+            if not isinstance(parsed, dict):
+                return None
+
+            headline = str(parsed.get("headline") or "").strip()
+            if not headline or len(headline) > 140:
+                return None
+
+            raw_ctx = parsed.get("context_line")
+            if base_context_line is None:
+                context_line = None
+            else:
+                context_line = str(raw_ctx).strip() if raw_ctx not in (None, "") else base_context_line
+                if len(context_line) > 220:
+                    context_line = base_context_line
+
+            spoken_raw = str(parsed.get("spoken_greeting") or "").strip()
+            spoken = _clean_spoken(spoken_raw) if spoken_raw else _clean_spoken(
+                f"{headline} {context_line}" if context_line else headline
+            )
+            return headline, context_line, spoken, model_name
+        except Exception as exc:
+            logger.debug("Ollama greeting generation skipped (falling back to template): %s", exc)
+            return None
+
     async def resolve_current_greeting(
         self,
         *,
@@ -1067,6 +1183,8 @@ class GreetingService:
         tone_override: GreetingTone | None = None,
         last_greeting_id: str | None = None,
         surface: str = "home",
+        use_ai: bool = True,
+        user_message: str | None = None,
     ) -> GreetingCurrentData:
         prefs = await self.get_preferences(user_id, company_id)
         language: GreetingLanguage = language_override or prefs.language
@@ -1097,6 +1215,11 @@ class GreetingService:
             last_greeting_id=last_greeting_id,
         )
 
+        greeting_id = rot_id
+        headline = rot_headline
+        context_line: str | None = None
+        matched_rule = "time_rotation"
+
         # 1. Personal Milestone (highest priority)
         milestone = await self._resolve_personal_milestone(
             employee=employee,
@@ -1106,85 +1229,77 @@ class GreetingService:
             allow_emoji=allow_emoji,
         )
         if milestone:
-            gid, headline, context_line = milestone
-            return GreetingCurrentData(
-                greeting_id=gid,
-                headline=headline,
-                context_line=context_line,
-                spoken_greeting=_clean_spoken(f"{headline} {context_line}"),
-                matched_rule="personal_milestone",
-                time_bucket=time_bucket,
-                language=language,
-                tone=tone,
-                starters=starters,
-            )
+            greeting_id, headline, context_line = milestone
+            matched_rule = "personal_milestone"
+        else:
+            # 2. Active Org Greeting Banner Note
+            org_note = await self.get_org_note(company_id)
+            if org_note and org_note.message:
+                greeting_id = f"org_note_{org_note.id}"
+                context_line = org_note.message
+                matched_rule = "org_note"
+            else:
+                # 3. Company Occasion / Festival
+                occasion_matched = False
+                if prefs.show_occasions:
+                    occasions = await self.list_occasions(company_id, upcoming_days=0, tz_name=timezone_name)
+                    if occasions:
+                        occ = occasions[0]
+                        greeting_id = f"occasion_{occ.id}"
+                        context_line = occ.greeting_line
+                        matched_rule = "occasion"
+                        occasion_matched = True
 
-        # 2. Active Org Greeting Banner Note
-        org_note = await self.get_org_note(company_id)
-        if org_note and org_note.message:
-            return GreetingCurrentData(
-                greeting_id=f"org_note_{org_note.id}",
-                headline=rot_headline,
-                context_line=org_note.message,
-                spoken_greeting=_clean_spoken(f"{rot_headline} {org_note.message}"),
-                matched_rule="org_note",
-                time_bucket=time_bucket,
-                language=language,
-                tone=tone,
-                starters=starters,
-            )
+                # 4. Live RBAC-safe Role Context Subtitle
+                if not occasion_matched and prefs.show_work_context:
+                    ctx = await self._build_role_context_line(
+                        role=role,
+                        user_id=user_id,
+                        company_id=company_id,
+                        employee=employee,
+                        today=today,
+                        language=language,
+                    )
+                    if ctx:
+                        context_line = ctx
+                        matched_rule = "role_context"
 
-        # 3. Company Occasion / Festival
-        if prefs.show_occasions:
-            occasions = await self.list_occasions(company_id, upcoming_days=0, tz_name=timezone_name)
-            if occasions:
-                occ = occasions[0]
-                return GreetingCurrentData(
-                    greeting_id=f"occasion_{occ.id}",
-                    headline=rot_headline,
-                    context_line=occ.greeting_line,
-                    spoken_greeting=_clean_spoken(f"{rot_headline} {occ.greeting_line}"),
-                    matched_rule="occasion",
-                    time_bucket=time_bucket,
-                    language=language,
-                    tone=tone,
-                    starters=starters,
-                )
+        spoken = _clean_spoken(f"{headline} {context_line}" if context_line else headline)
+        generated_by: str = "template"
+        model_used: str | None = None
 
-        # 4. Live RBAC-safe Role Context Subtitle
-        if prefs.show_work_context:
-            context_line = await self._build_role_context_line(
+        if use_ai:
+            ai_result = await self._polish_with_ollama(
+                display_name=display_name,
                 role=role,
-                user_id=user_id,
-                company_id=company_id,
-                employee=employee,
-                today=today,
                 language=language,
+                tone=tone,
+                time_bucket=time_bucket,
+                weekday=weekday,
+                matched_rule=matched_rule,
+                base_headline=headline,
+                base_context_line=context_line,
+                allow_emoji=allow_emoji,
+                surface=surface,
+                user_message=user_message,
             )
-            if context_line:
-                return GreetingCurrentData(
-                    greeting_id=rot_id,
-                    headline=rot_headline,
-                    context_line=context_line,
-                    spoken_greeting=_clean_spoken(f"{rot_headline} {context_line}"),
-                    matched_rule="role_context",
-                    time_bucket=time_bucket,
-                    language=language,
-                    tone=tone,
-                    starters=starters,
-                )
+            if ai_result:
+                headline, context_line, spoken, model_used = ai_result
+                generated_by = "ollama"
+                greeting_id = f"{greeting_id}_ai"
 
-        # 5. Time-of-Day + Weekday Natural Rotation
         return GreetingCurrentData(
-            greeting_id=rot_id,
-            headline=rot_headline,
-            context_line=None,
-            spoken_greeting=_clean_spoken(rot_headline),
-            matched_rule="time_rotation",
+            greeting_id=greeting_id,
+            headline=headline,
+            context_line=context_line,
+            spoken_greeting=spoken,
+            matched_rule=matched_rule,  # type: ignore[arg-type]
             time_bucket=time_bucket,
             language=language,
             tone=tone,
             starters=starters,
+            generated_by=generated_by,  # type: ignore[arg-type]
+            model=model_used,
         )
 
     async def respond_to_chat_greeting(
@@ -1204,6 +1319,8 @@ class GreetingService:
             language_override=payload.language,
             tone_override=payload.tone,
             surface="chat",
+            use_ai=payload.use_ai,
+            user_message=payload.message,
         )
         return GreetingRespondData(
             matched=matched,
@@ -1214,4 +1331,6 @@ class GreetingService:
             language=resolved.language,
             tone=resolved.tone,
             starters=resolved.starters[:3],
+            generated_by=resolved.generated_by,
+            model=resolved.model,
         )

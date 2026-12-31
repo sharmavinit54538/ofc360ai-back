@@ -70,6 +70,7 @@ async def get_current_greeting(
     tone: GreetingTone | None = Query(default=None),
     last_greeting_id: str | None = Query(default=None, max_length=120),
     surface: GreetingSurface = Query(default="home"),
+    use_ai: bool = Query(default=True, description="Use local Ollama to phrase the greeting naturally with template fallback"),
 ) -> APIResponse[GreetingCurrentData]:
     user_id, company_id, role, _ = _extract_context(claims)
     service = GreetingService(session)
@@ -82,6 +83,7 @@ async def get_current_greeting(
         tone_override=tone,
         last_greeting_id=last_greeting_id,
         surface=surface,
+        use_ai=use_ai,
     )
     return APIResponse(
         success=True,
